@@ -254,6 +254,62 @@ def test_hisparse_appends_reference_slots_within_a_mirror_phase(monkeypatch):
     assert state.device_group_index == 1
 
 
+def test_hisparse_staging_grows_past_the_configured_bound(monkeypatch):
+    """A batch larger than the configured bound must not abort the step."""
+    worker = _make_hisparse_worker()
+    worker.is_host_writer = True
+    state = _SlotMappingStaging(
+        MagicMock(), MagicMock(), torch.empty(4, dtype=torch.int64)
+    )
+    worker._slot_mapping_staging = state
+    handle = SimpleNamespace(runtime=SimpleNamespace(device_group_index=1))
+    worker.cache_handles = _as_cache_handles(handle)
+    worker._row_mirror_num_rows = 1
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: MagicMock())
+
+    handle.slot_mapping = torch.tensor([1, 2, 3], dtype=torch.int64)
+    worker._stage_row_mirror_mapping(3)
+    handle.slot_mapping = torch.tensor([4, 5, 6], dtype=torch.int64)
+    worker._stage_row_mirror_mapping(3)
+
+    torch.testing.assert_close(state.slots[:6], torch.tensor([1, 2, 3, 4, 5, 6]))
+    assert state.slots.shape[0] == 8
+    assert state.num_tokens == 6
+
+
+def test_hisparse_unfinished_phase_is_mirrored_before_the_next_step(monkeypatch):
+    """Rows staged after a forward must not be resolved against the next step."""
+    worker = _make_hisparse_worker()
+    worker.is_host_writer = True
+    state = _SlotMappingStaging(
+        MagicMock(), MagicMock(), torch.empty(4, dtype=torch.int64)
+    )
+    state.candidates = (HiSparseRowMirror((100, 500), 1000, 4),)
+    state.slots[:2] = torch.tensor([102, 103], dtype=torch.int64)
+    state.num_tokens = 2
+    state.device_group_index = 0
+    worker._slot_mapping_staging = state
+    handle = SimpleNamespace(runtime=SimpleNamespace(device_group_index=0))
+    worker.cache_handles = _as_cache_handles(handle)
+    mirrored = MagicMock()
+    monkeypatch.setattr(worker, "_enqueue_written_rows", mirrored)
+
+    worker._finish_staged_phase()
+
+    assert worker._row_mirrors == (HiSparseRowMirror((102, 502), 1002, 2),)
+    mirrored.assert_called_once_with()
+    assert state.num_tokens == 0
+    assert not worker._in_step
+
+    worker.cache_handles[0].slot_mapping = torch.tensor(
+        [1, 2, 3, 4], dtype=torch.int64
+    )
+    worker._stage_row_mirror_mapping(4)
+
+    assert state.slots.shape[0] == 4
+    assert state.num_tokens == 4
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_calls"),
     [(CUDAGraphMode.PIECEWISE, 1), (CUDAGraphMode.FULL, 0)],

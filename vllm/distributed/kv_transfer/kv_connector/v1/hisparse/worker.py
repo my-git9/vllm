@@ -422,7 +422,7 @@ class HiSparseConnectorWorker:
         request_ids: list[str] | None = None,
         num_tokens: int = 0,
     ) -> None:
-        self._stage_row_mirror_mapping(num_tokens)
+        self._finish_staged_phase()
         self._finish_previous_step()
         previous_host_write_event = self.host_write_event
         self.host_write_event = self.host_write_events[self._next_host_write_event]
@@ -439,6 +439,7 @@ class HiSparseConnectorWorker:
             self._slot_mapping_staging.candidates = mirrors
         self._set_row_mirrors(mirrors)
         self._clear_forward_mirror_state()
+        self._stage_row_mirror_mapping(num_tokens)
         self._in_step = True
         for handle in self.cache_handles:
             handle.all_context_pages_on_device = metadata.all_context_pages_on_device
@@ -499,10 +500,7 @@ class HiSparseConnectorWorker:
         start = state.num_tokens
         end = start + num_tokens
         if end > state.slots.shape[0]:
-            raise ValueError(
-                "HiSparse row mapping exceeds staging capacity: "
-                f"{end} > {state.slots.shape[0]}."
-            )
+            self._grow_slot_staging(state, end)
         main_stream = torch.accelerator.current_stream()
         state.stream.wait_stream(main_stream)
         with state.stream:
@@ -513,6 +511,20 @@ class HiSparseConnectorWorker:
             state.event.record(state.stream)
         state.num_tokens = end
         state.device_group_index = device_group_index
+
+    @staticmethod
+    def _grow_slot_staging(state: _SlotMappingStaging, size: int) -> None:
+        """Grow the pinned staging when a batch exceeds the configured bound."""
+        staged = state.slots
+        state.slots = torch.empty(
+            max(size, 2 * staged.shape[0]),
+            dtype=staged.dtype,
+            device=staged.device,
+            pin_memory=staged.is_pinned(),
+        )
+        with state.stream:
+            # Order behind the copies already staged for this phase.
+            state.slots[: state.num_tokens].copy_(staged[: state.num_tokens])
 
     def _resolve_row_mirrors(self, state: _SlotMappingStaging) -> None:
         """Compute the final row mirrors from the staged GPU slot mapping."""
@@ -874,17 +886,17 @@ class HiSparseConnectorWorker:
             transfer_ids=tuple(transfer.transfer_id for transfer in transfers),
         )
 
-    def _enqueue_host_mirror(
-        self,
-        ready_event: torch.Event | None = None,
-    ) -> None:
+    def _enqueue_written_rows(
+        self, ready_event: torch.Event | None = None
+    ) -> tuple[list[tuple[int, HiSparseCacheHandle]], HiSparseCacheHandle, int] | None:
+        """Mirror the rows the last forward wrote, with its mirror metadata."""
         active = [
             (index, handle)
             for index, handle in enumerate(self.cache_handles)
             if handle.num_actual_tokens != 0
         ]
         if not active:
-            return
+            return None
 
         def mirror_key(handle: HiSparseCacheHandle) -> tuple:
             slots = handle.mirror_slot_mapping
@@ -904,13 +916,13 @@ class HiSparseConnectorWorker:
             )
         cache = active[0][1]
         if not cache.host_mirror_required:
-            return
+            return None
         dst_slots = cache.mirror_slot_mapping
         if dst_slots is None:
             raise RuntimeError("HiSparse host mirror has no source slot mapping.")
         num_rows = min(cache.num_actual_tokens, dst_slots.numel())
         if num_rows == 0:
-            return
+            return None
         if self.is_host_writer:
             # The drafter has not written its layers' rows yet; the next
             # start_step mirrors them after it runs.
@@ -930,12 +942,40 @@ class HiSparseConnectorWorker:
             if pending_layers:
                 self._enqueue_row_dma(pending_layers, ready_event=ready_event)
                 self._submitted_mirror_layers.update(pending_layers)
+        return active, cache, num_rows
+
+    def _enqueue_host_mirror(
+        self,
+        ready_event: torch.Event | None = None,
+    ) -> None:
+        mirrored = self._enqueue_written_rows(ready_event)
+        if mirrored is None:
+            return
+        active, cache, num_rows = mirrored
         assert cache.req_id_per_token is not None
+        assert cache.mirror_slot_mapping is not None
         self._invalidate_written_slots(
             [handle.runtime for _, handle in active if handle.runtime.is_group_leader],
-            dst_slots[:num_rows],
+            cache.mirror_slot_mapping[:num_rows],
             cache.req_id_per_token[:num_rows],
         )
+
+    def _finish_staged_phase(self) -> None:
+        """Close a mirror phase whose step never reached finish_forward.
+
+        Staged rows were read against the candidates and slot mapping of the
+        step that staged them, so mirror them before this step replaces either.
+        Their written slots are not re-validated here: a preemption since that
+        step may already have invalidated them.
+        """
+        state = self._slot_mapping_staging
+        if state is None or not state.num_tokens:
+            return
+        state.event.synchronize()
+        self._resolve_row_mirrors(state)
+        self._enqueue_written_rows()
+        self._clear_forward_mirror_state()
+        self._in_step = False
 
     def _finish_mirror_phase(self, ready_event: torch.Event | None = None) -> None:
         state = self._slot_mapping_staging
